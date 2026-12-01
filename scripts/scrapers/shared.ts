@@ -12,14 +12,32 @@ const MAX_RETRY_AFTER_MS = 15000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+export interface HttpErrorResponse {
+  server?: string | null;
+  body?: string;
+}
+
 // Thrown for any non-ok response. Carries the status and any Retry-After the
 // origin sent, both of which are lost if we only stringify into the message.
+//
+// The message also names the Server header and summarises the body. On
+// 2026-11-29 Lancehoudt and Namibian Hardwood both logged a bare "HTTP 403",
+// with nothing to say whether a CDN, a host firewall or WordPress refused the
+// scraper. The header alone can't settle that behind Cloudflare, which stamps
+// "server: cloudflare" on the origin's own responses too, so the body goes in.
 export class HttpError extends Error {
   readonly status: number;
   readonly retryAfterMs?: number;
 
-  constructor(status: number, url: string, retryAfterMs?: number) {
-    super(`HTTP ${status} for ${url}`);
+  constructor(
+    status: number,
+    url: string,
+    retryAfterMs?: number,
+    response: HttpErrorResponse = {},
+  ) {
+    const server = response.server ? ` (server: ${response.server})` : "";
+    const body = response.body?.trim() ? `: ${summariseBody(response.body, "response")}` : "";
+    super(`HTTP ${status} for ${url}${server}${body}`);
     this.name = "HttpError";
     this.status = status;
     this.retryAfterMs = retryAfterMs;
@@ -118,7 +136,13 @@ export async function fetchText(
         signal: ctrl.signal,
       });
       if (!res.ok) {
-        throw new HttpError(res.status, url, parseRetryAfter(res.headers.get("retry-after")));
+        // A body that fails to arrive mustn't turn an HTTP error into a
+        // network error, which would be retried and reported as something else.
+        const body = await res.text().catch(() => "");
+        throw new HttpError(res.status, url, parseRetryAfter(res.headers.get("retry-after")), {
+          server: res.headers.get("server"),
+          body,
+        });
       }
       return await res.text();
     } catch (err) {
@@ -128,7 +152,7 @@ export async function fetchText(
         await sleep(retryDelayMs(err, backoffMs, attempt));
         continue;
       }
-      // HttpError already names its status and URL, and callers branch on it.
+      // HttpError already names its status, URL and server, and callers branch on it.
       if (err instanceof HttpError) throw err;
       throw new Error(describeFetchFailure(err, url, timeoutMs, attempt), { cause: err });
     } finally {
@@ -139,8 +163,8 @@ export async function fetchText(
 }
 
 // Known bot-challenge pages, matched on markers in their HTML. A store API
-// answering 200 with one of these means the host is refusing the scraper,
-// which no retry or parser change will fix.
+// answering with one of these, under a 200 or an error status, means the host
+// is refusing the scraper, which no retry or parser change will fix.
 const CHALLENGE_MARKERS: { pattern: RegExp; name: string }[] = [
   { pattern: /sgcaptcha/i, name: "SiteGround anti-bot challenge" },
   { pattern: /cf-chl|challenge-platform|cf_chl_opt/i, name: "Cloudflare challenge" },
@@ -156,10 +180,16 @@ const CHALLENGE_MARKERS: { pattern: RegExp; name: string }[] = [
  * to say what the page was.
  */
 export function describeNonJson(body: string): string {
+  return summariseBody(body, "non-JSON response");
+}
+
+// Names a known challenge page, or calls the body `unrecognised`, then adds
+// the page title, the size and the start of the body.
+function summariseBody(body: string, unrecognised: string): string {
   const challenge = CHALLENGE_MARKERS.find((m) => m.pattern.test(body));
   const title = body.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1]?.trim();
   const snippet = body.replace(/\s+/g, " ").trim().slice(0, 160);
-  const what = challenge ? `${challenge.name} page` : "non-JSON response";
+  const what = challenge ? `${challenge.name} page` : unrecognised;
   return `${what}${title ? ` titled "${title}"` : ""} (${body.length} bytes): ${snippet}`;
 }
 

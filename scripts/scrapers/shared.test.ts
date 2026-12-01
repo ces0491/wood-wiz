@@ -487,3 +487,62 @@ describe("non-JSON responses", () => {
     );
   });
 });
+
+// 2026-11-29: two vendors logged a bare "HTTP 403" and nothing to say which
+// layer refused the scraper.
+describe("HTTP error messages", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const fetchOnce = () => fetchText("https://store.test/api", 1000, { attempts: 1 }).catch((e) => e);
+
+  test("names the server and a challenge page that came with a 403", async () => {
+    const body =
+      '<html><head><title>Just a moment...</title></head><body><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script></body></html>';
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { status: 403, headers: { server: "cloudflare" } })),
+    );
+    const err = await fetchOnce();
+    expect(err).toBeInstanceOf(HttpError);
+    expect(err.status).toBe(403);
+    expect(err.message).toMatch(
+      /^HTTP 403 for https:\/\/store\.test\/api \(server: cloudflare\): Cloudflare challenge page titled "Just a moment\.\.\." \(\d+ bytes\): <html>/,
+    );
+  });
+
+  test("shows a JSON refusal as it came, so it reads apart from a block page", async () => {
+    const body = '{"code":"rest_forbidden","message":"Sorry, you are not allowed to do that."}';
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { status: 403, headers: { server: "LiteSpeed" } })),
+    );
+    const err = await fetchOnce();
+    expect(err.message).toBe(
+      `HTTP 403 for https://store.test/api (server: LiteSpeed): response (${body.length} bytes): ${body}`,
+    );
+  });
+
+  test("adds nothing when there is no server header and no body", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 403 })));
+    const err = await fetchOnce();
+    expect(err.message).toBe("HTTP 403 for https://store.test/api");
+  });
+
+  test("a body that fails to arrive still leaves a non-retried HttpError", async () => {
+    const fetchMock = vi.fn(async () => {
+      const broken = new ReadableStream({
+        start(controller) {
+          controller.error(new Error("socket closed"));
+        },
+      });
+      return new Response(broken, { status: 403, headers: { server: "LiteSpeed" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const err = await fetchText("https://store.test/api", 1000, { backoffMs: 1 }).catch((e) => e);
+    expect(err).toBeInstanceOf(HttpError);
+    expect(err.message).toBe("HTTP 403 for https://store.test/api (server: LiteSpeed)");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
